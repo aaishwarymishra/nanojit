@@ -26,7 +26,7 @@ def test_trace_default_is_constant() -> None:
 
     program = trace(model, np.zeros((2, 3), dtype=np.float32))
     assert sum(i.op == "input" for i in program.instructions) == 1
-    consts = [i.inputs[0] for i in program.instructions if i.op == "const"]
+    consts = [i.attrs[0] for i in program.instructions if i.op == "const"]
     assert any(int(c) == 2 for c in consts)
 
 
@@ -36,7 +36,7 @@ def test_trace_passed_scalar_is_constant() -> None:
 
     program = trace(model, np.zeros(3), 3)
     assert sum(i.op == "input" for i in program.instructions) == 1
-    consts = [i.inputs[0] for i in program.instructions if i.op == "const"]
+    consts = [i.attrs[0] for i in program.instructions if i.op == "const"]
     assert any(int(c) == 3 for c in consts)
 
 
@@ -46,7 +46,7 @@ def test_trace_list_and_dict_are_constants() -> None:
 
     program = trace(model, np.zeros((2, 3)), 10, {"scale": 4})
     assert sum(i.op == "input" for i in program.instructions) == 1
-    consts = [int(i.inputs[0]) for i in program.instructions if i.op == "const"]
+    consts = [int(i.attrs[0]) for i in program.instructions if i.op == "const"]
     assert 10 in consts and 4 in consts
 
 
@@ -156,6 +156,37 @@ def test_mul_broadcasts_leading_dims() -> None:
     assert spec is not None and spec.shape == (5, 2, 3)
 
 
+def test_weak_scalar_keeps_input_dtype() -> None:
+    a = tensor("a", (2, 3), np.float32)
+    for expr in (a * 2, a + 2.0, 2 * a):
+        spec = expr.spec
+        assert spec is not None
+        assert spec.dtype == np.float32
+        assert spec.shape == (2, 3)
+
+
+def test_weak_scalar_adapts_to_integer_array() -> None:
+    a = tensor("a", (3,), np.int32)
+    spec = (a + 2).spec
+    assert spec is not None and spec.dtype == np.int32
+    spec = (a + 2.0).spec
+    assert spec is not None and spec.dtype == np.float64
+
+
+def test_strong_array_const_promotes() -> None:
+    a = tensor("a", (3,), np.float32)
+    b = Expr.from_numpy(np.ones(3, np.float64), op="const")
+    spec = (a + b).spec
+    assert spec is not None and spec.dtype == np.float64
+
+
+def test_weak_subgraph_stays_weak() -> None:
+    a = tensor("a", (3,), np.float32)
+    c = Expr.as_expr(2) * Expr.as_expr(3)
+    spec = (a + c).spec
+    assert spec is not None and spec.dtype == np.float32
+
+
 def test_incompatible_broadcast_raises() -> None:
     a, b = tensor("a", (2, 3)), tensor("b", (4,))
     try:
@@ -218,7 +249,7 @@ def test_const_instruction_stores_literal_not_result() -> None:
     program = lower_to_ir(x + 5)
     const = program.instructions[1]
     assert const.op == "const"
-    assert int(const.inputs[0]) == 5
+    assert int(const.attrs[0]) == 5
     add = program.instructions[2]
     assert add.op == "add"
     assert add.inputs == ("%0", "%1")
@@ -230,7 +261,7 @@ def test_program_str_renders_inputs_and_instructions() -> None:
     assert "inputs:" in text
     assert "%0: float32[2, 3]" in text
     assert "const 2 : int64[]" in text
-    assert "mul %0, %1 : float64[2, 3]" in text
+    assert "mul %0, %1 : float32[2, 3]" in text
     assert text.rstrip().endswith("return %2")
 
 

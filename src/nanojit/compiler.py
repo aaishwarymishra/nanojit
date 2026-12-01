@@ -6,13 +6,17 @@ from typing import Any
 import numpy as np
 from numpy.typing import DTypeLike, NDArray
 
-type ExprLike = Expr | int | float | NDArray[Any]
+type ConstValue = int | float | NDArray[Any]
+type ExprLike = Expr | ConstValue
 
 
 @dataclass(frozen=True)
 class TensorSpec:
     shape: tuple[int, ...]
     dtype: DTypeLike = np.float32
+    # A weak scalar (a Python literal) adapts to the other operand's dtype,
+    # matching NumPy's NEP 50 promotion rules.
+    weak: bool = False
 
     def infer_broadcast_shape(self, other: TensorSpec) -> tuple[int, ...]:
         """Infer the broadcasted shape of two tensor specs."""
@@ -57,16 +61,32 @@ class TensorSpec:
         )
         return broadcasted_batch_shape + (self.shape[-2], other.shape[-1])
 
-    def broadcast(self, other: TensorSpec) -> TensorSpec:
+    def broadcast(
+        self,
+        other: TensorSpec,
+        dtype: DTypeLike | None = None,
+        weak: bool = False,
+    ) -> TensorSpec:
         return TensorSpec(
             shape=self.infer_broadcast_shape(other),
-            dtype=np.result_type(self.dtype, other.dtype),
+            dtype=dtype
+            if dtype is not None
+            else np.result_type(self.dtype, other.dtype),
+            weak=weak,
         )
 
-    def matmul(self, other: TensorSpec) -> TensorSpec:
+    def matmul(
+        self,
+        other: TensorSpec,
+        dtype: DTypeLike | None = None,
+        weak: bool = False,
+    ) -> TensorSpec:
         return TensorSpec(
             shape=self.infer_matmul_shape(other),
-            dtype=np.result_type(self.dtype, other.dtype),
+            dtype=dtype
+            if dtype is not None
+            else np.result_type(self.dtype, other.dtype),
+            weak=weak,
         )
 
 
@@ -74,7 +94,7 @@ class TensorSpec:
 class Expr:
     op: str
     inputs: tuple[Expr, ...] = ()
-    value: NDArray[Any] | None = None
+    value: ConstValue | None = None
     name: str | None = None
     spec: TensorSpec | None = None
 
@@ -93,22 +113,30 @@ class Expr:
     def as_expr(value: Any) -> Expr:
         if isinstance(value, Expr):
             return value
-        if not isinstance(value, (int, float, np.ndarray)):
-            raise TypeError(
-                f"Cannot convert {type(value)} to Expr. Must be int, float, or np.ndarray."
+        if isinstance(value, np.ndarray):
+            return Expr.from_numpy(value, op="const", name=None)
+        if isinstance(value, (int, float)):
+            # Keep the Python scalar (not np.asarray) so it stays weak.
+            return Expr(
+                op="const",
+                value=value,
+                spec=TensorSpec(shape=(), dtype=np.result_type(value), weak=True),
             )
-        array = np.array(value)
-        return Expr.from_numpy(array, op="const", name=None)
+        raise TypeError(
+            f"Cannot convert {type(value)} to Expr. Must be int, float, or np.ndarray."
+        )
 
     def _binary(self, other: ExprLike, op: str, *, reflected: bool = False) -> Expr:
         other_expr = self.as_expr(other)
         lhs, rhs = (other_expr, self) if reflected else (self, other_expr)
         if lhs.spec is None or rhs.spec is None:
             raise ValueError("Expr must have a TensorSpec for shape inference.")
+        dtype = _binary_dtype(lhs, rhs)
+        weak = lhs.spec.weak and rhs.spec.weak
         spec = (
-            lhs.spec.matmul(rhs.spec)
+            lhs.spec.matmul(rhs.spec, dtype, weak)
             if op == "matmul"
-            else lhs.spec.broadcast(rhs.spec)
+            else lhs.spec.broadcast(rhs.spec, dtype, weak)
         )
         return Expr(op=op, inputs=(lhs, rhs), spec=spec)
 
@@ -137,13 +165,41 @@ class Expr:
         return self._binary(other, "matmul", reflected=True)
 
 
+def _weak_result(weak: Expr, other_dtype: DTypeLike) -> DTypeLike:
+    """Dtype of ``weak`` combined with a strong operand (NEP 50)."""
+    if weak.spec is None:
+        raise ValueError("Expr must have a TensorSpec for dtype inference.")
+    if weak.value is not None:
+        # A literal: let NumPy use the exact value (also catches overflow).
+        return np.result_type(other_dtype, weak.value)
+    # A computed weak subgraph: only its kind (int vs float) is weak.
+    if np.dtype(weak.spec.dtype).kind in ("i", "u"):
+        return np.dtype(other_dtype)
+    if np.dtype(other_dtype).kind in ("i", "u"):
+        return np.dtype(np.float64)
+    return np.dtype(other_dtype)
+
+
+def _binary_dtype(lhs: Expr, rhs: Expr) -> DTypeLike:
+    """Resolve the result dtype, letting weak scalars adapt (NEP 50)."""
+    if lhs.spec is None or rhs.spec is None:
+        raise ValueError("Expr must have a TensorSpec for dtype inference.")
+    if lhs.spec.weak and not rhs.spec.weak:
+        return _weak_result(lhs, rhs.spec.dtype)
+    if rhs.spec.weak and not lhs.spec.weak:
+        return _weak_result(rhs, lhs.spec.dtype)
+    return np.result_type(lhs.spec.dtype, rhs.spec.dtype)
+
+
 @dataclass
 class Instruction:
     output: str
     op: str
-    inputs: tuple[str | NDArray[Any], ...]
+    inputs: tuple[str, ...]
     spec: TensorSpec
     name: str | None = None
+    # Constant payloads live here, separate from register operands.
+    attrs: tuple[ConstValue, ...] = ()
 
 
 @dataclass
@@ -160,7 +216,7 @@ class Program:
             if i.op == "input":
                 continue
             if i.op == "const":
-                rhs = "const " + ", ".join(str(v) for v in i.inputs)
+                rhs = "const " + ", ".join(str(v) for v in i.attrs)
             else:
                 rhs = f"{i.op} " + ", ".join(str(v) for v in i.inputs)
             lines.append(f"    {i.output} = {rhs} : {_format_spec(i.spec)}")
@@ -210,9 +266,11 @@ def lower_to_ir(root_node: Expr, input_nodes: Sequence[Expr] | None = None) -> P
         if node.op == "const":
             if node.value is None:
                 raise ValueError("Const Expr is missing its value.")
-            inputs: tuple[str | NDArray[Any], ...] = (node.value,)
+            inputs: tuple[str, ...] = ()
+            attrs: tuple[ConstValue, ...] = (node.value,)
         else:
             inputs = preds
+            attrs = ()
         instructions.append(
             Instruction(
                 output=output,
@@ -220,6 +278,7 @@ def lower_to_ir(root_node: Expr, input_nodes: Sequence[Expr] | None = None) -> P
                 inputs=inputs,
                 spec=_require_spec(node),
                 name=node.name,
+                attrs=attrs,
             )
         )
         return output

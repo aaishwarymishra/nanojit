@@ -12,7 +12,10 @@ toward optimization and code generation for machine-learning workloads.
    become symbolic inputs (shape/dtype are the spec); other values (scalars,
    defaults, lists, dicts) stay constants.
 3. `lower_to_ir` walks the resulting graph, assigns virtual registers (`%0`, `%1`,
-   ...) and returns a `Program` of SSA `Instruction`s.
+   ...) and returns a `Program` of SSA `Instruction`s. Constants are stored as
+   attributes, separate from register operands.
+4. `optimize` verifies the program, then runs constant folding, CSE, and
+   dead-code elimination. `execute` interprets the result on NumPy.
 
 ## Example
 
@@ -49,12 +52,12 @@ Early prototype / learning project.
 
 - [x] Symbolic tracing of scalar expressions
 - [x] SSA-style IR (`Program` / `Instruction`) with register reuse
-- [x] Shape and dtype inference — prerequisite for every backend
-- [ ] Array / tensor ops and a reference lowering to NumPy (eager execution)
-- [ ] Optimization passes: constant folding, CSE, dead-code elimination
+- [x] Shape and dtype inference, including NumPy (NEP 50) weak-scalar promotion
+- [x] Array / tensor ops and a reference interpreter on NumPy
+- [x] Verifier plus constant folding, CSE, and dead-code elimination
+- [x] Differential tests against eager NumPy (randomized graphs + dtype checks)
 - [ ] Fusion pass + kernel selection (pattern match subgraphs → dispatch)
-- [ ] Triton backend for fused elementwise kernels
-- [ ] Tests and CI
+- [ ] Metal backend for fused elementwise kernels (Triton optional; see Backends)
 
 ## Backends
 
@@ -105,6 +108,10 @@ src/nanojit/
   __init__.py   package entry point
   __main__.py   demo entry point (`python -m nanojit`)
   compiler.py   Expr graph, tracer, and IR lowering
+  ops.py        op registry shared by the interpreter and passes
+  passes.py     verifier, constant folding, CSE, DCE, and `optimize`
+  backend.py    NumPy interpreter and `compile` wrapper
+tests/          compiler, backend, passes, and differential fuzz tests
 benchmarks/
   harness.py             timing loop and markdown table
   kernels/binary_ops.py  add/sub/mul/div cases

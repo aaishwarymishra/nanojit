@@ -6,13 +6,8 @@ import numpy as np
 from numpy.typing import NDArray
 
 from nanojit.compiler import Program, bind_arguments, trace
-
-_OPS: dict[str, Callable[..., Any]] = {
-    "add": np.add,
-    "sub": np.subtract,
-    "mul": np.multiply,
-    "matmul": np.matmul,
-}
+from nanojit.ops import OPS
+from nanojit.passes import optimize
 
 
 def execute(program: Program, *args: NDArray[Any]) -> NDArray[Any]:
@@ -21,7 +16,7 @@ def execute(program: Program, *args: NDArray[Any]) -> NDArray[Any]:
     if len(args) != len(input_insts):
         raise ValueError(f"Expected {len(input_insts)} inputs, got {len(args)}.")
 
-    env: dict[str, NDArray[Any]] = {}
+    env: dict[str, Any] = {}
     for inst, value in zip(input_insts, args):
         if not isinstance(value, np.ndarray):
             raise TypeError(
@@ -39,15 +34,14 @@ def execute(program: Program, *args: NDArray[Any]) -> NDArray[Any]:
         if inst.op == "input":
             continue
         if inst.op == "const":
-            env[inst.output] = np.asarray(inst.inputs[0])
+            # Keep the raw literal: np.asarray would turn a weak scalar strong.
+            env[inst.output] = inst.attrs[0]
             continue
-        if inst.op not in _OPS:
+        if inst.op not in OPS:
             raise ValueError(f"Unsupported op: {inst.op!r}")
-        env[inst.output] = np.asarray(
-            _OPS[inst.op](*(env[str(r)] for r in inst.inputs))
-        )
+        env[inst.output] = OPS[inst.op](*(env[r] for r in inst.inputs))
 
-    return env[program.output]
+    return np.asarray(env[program.output])
 
 
 def compile(
@@ -57,7 +51,7 @@ def compile(
     sig = inspect.signature(fn)
     example_args = bind_arguments(sig, *args, **kwargs)
 
-    program = trace(fn, *args, **kwargs)
+    program = optimize(trace(fn, *args, **kwargs))
     input_names = [
         inst.name
         for inst in program.instructions

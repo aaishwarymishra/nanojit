@@ -7,6 +7,7 @@ from .compiler import (
     lower_to_ir,
     trace,
 )
+from .passes import constant_fold, cse, dce, optimize, verify
 
 __all__ = [
     "Expr",
@@ -14,9 +15,14 @@ __all__ = [
     "Program",
     "TensorSpec",
     "compile",
+    "constant_fold",
+    "cse",
+    "dce",
     "execute",
     "lower_to_ir",
+    "optimize",
     "trace",
+    "verify",
 ]
 
 
