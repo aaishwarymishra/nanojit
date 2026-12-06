@@ -112,8 +112,6 @@ def flashattention(q: mx.array, k: mx.array, v: mx.array) -> mx.array:
 
     reads = math.ceil(head_dim / SIMD_WIDTH)
     bd = reads * SIMD_WIDTH
-    # ponytail: cap shared_k + shared_v at <= 16 KB (bkv=16 for large head_dim);
-    # add simdgroup_matrix tiling if compute throughput matters more than simplicity.
     bkv = 16 if bd > 64 else 32
     if 2 * bkv * bd * 4 > 32768:
         raise ValueError(f"head_dim={head_dim} exceeds threadgroup memory budget.")

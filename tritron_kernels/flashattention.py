@@ -83,7 +83,6 @@ def flashattention(
     block_kv: int = 32,
 ) -> torch.Tensor:
     """Compute ``softmax((q @ k.T) / sqrt(head_dim)) @ v`` for 2-D self-attention tensors."""
-    # ponytail: assumes q, k, v share shape (seq_len, head_dim); add separate seq_q/seq_kv for cross-attention.
     if q.ndim != 2 or q.shape != k.shape or q.shape != v.shape:
         raise ValueError(
             f"Expected matching 2-D shapes for q, k, v, got {tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}."
@@ -95,13 +94,15 @@ def flashattention(
     if seq_len == 0 or head_dim == 0:
         return torch.empty_like(q)
 
-    # ponytail: generic triton-msl path hits the 32 KB threadgroup limit at BLOCK_D=64;
-    # upgrade to triton-msl's 4-D (Z, H, N_CTX, head_dim) template ABI for head_dim >= 64.
-    block_d = 32
-    if head_dim > block_d:
-        raise ValueError(
-            f"head_dim > {block_d} is not supported on this Metal path (got {head_dim})."
-        )
+    if q.device.type == "mps":
+        block_d = 32
+        if head_dim > block_d:
+            raise ValueError(
+                f"head_dim > {block_d} is not supported on this Metal path (got {head_dim})."
+            )
+    else:
+        # CUDA has no threadgroup limit; tile the head dimension directly.
+        block_d = max(16, triton.next_power_of_2(head_dim))
 
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     if head_dim < block_d:

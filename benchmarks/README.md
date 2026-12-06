@@ -48,6 +48,22 @@ size.
 similar. Do not sleep between calls: idle GPU clocks drop and the next call is
 slower (16M add: 2.0 ms → 3.2 ms after 2 ms idle).
 
+## CUDA
+
+`benchmarks/cuda_flashattention.py` is the FlashAttention comparison without MLX:
+the project's Triton kernel vs torch SDPA (FlashAttention for fp16/bf16,
+memory-efficient attention for fp32) and a naive eager baseline, timed with
+`triton.testing.do_bench` (CUDA events, L2 flush). It sweeps tile sizes, so it
+also reports what the shipped 32x32 default leaves on the table.
+
+```bash
+uv pip install torch triton
+python -m benchmarks.cuda_flashattention --seq-lens 512,1024,2048,4096 --head-dims 32,64,128
+```
+
+On CUDA the wrapper tiles `head_dim` directly (next power of two); the 32-column
+cap in `tritron_kernels/flashattention.py` is a triton-msl threadgroup limit.
+
 ## Adding an op
 
 Add it to `_OPS` in `metal_kernels/binary_ops.py` (symbol), `OP_SYMBOLS`
