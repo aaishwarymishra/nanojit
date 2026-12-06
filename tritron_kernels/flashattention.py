@@ -1,4 +1,6 @@
-"""Tiled 2-D matmul + softmax in Triton (triton-msl Metal backend)."""
+"""Tiled 2-D FlashAttention in Triton (triton-msl Metal backend)."""
+
+import math
 
 import torch
 import triton
@@ -12,93 +14,136 @@ except ImportError:
 prepare_metal_backend()
 
 
-@triton.jit()
+@triton.jit(do_not_specialize=["seq_len"])
 def flashattention_kernel(
-    a_ptr,
-    b_ptr,
-    c_ptr,
-    m,
-    n,
-    k,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    out_ptr,
+    seq_len,
+    head_dim,
+    scale,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    BLOCK_D: tl.constexpr,
 ) -> None:
-    pid_m = tl.program_id(0)
+    q_rows = tl.program_id(0) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    kv_tile = tl.arange(0, BLOCK_KV)
+    d_cols = tl.arange(0, BLOCK_D)
 
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
+    q_valid = q_rows[:, None] < seq_len
+    q = tl.load(
+        q_ptr + q_rows[:, None] * head_dim + d_cols[None, :],
+        mask=q_valid,
+        other=0.0,
+    )
+    q = (q * scale).to(q_ptr.dtype.element_ty)
 
-    a_ptrs = a_ptr + offs_m[:, None] * k + offs_k[None, :]
-    b_ptrs = b_ptr + offs_k[:, None] * n + offs_n[None, :]
+    running_max = tl.full((BLOCK_Q,), -float("inf"), dtype=tl.float32)
+    running_sum = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+    output = tl.zeros((BLOCK_Q, BLOCK_D), dtype=tl.float32)
 
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k_start in range(0, k, BLOCK_K):
-        k_mask = (k_start + offs_k) < k
-        a = tl.load(a_ptrs, mask=(offs_m[:, None] < m) & k_mask[None, :], other=0.0)
-        b = tl.load(b_ptrs, mask=k_mask[:, None] & (offs_n[None, :] < n), other=0.0)
-        acc = tl.dot(a, b, acc)
-        a_ptrs += BLOCK_K
-        b_ptrs += BLOCK_K * n
+    for kv_start in range(0, seq_len, BLOCK_KV):
+        kv_rows = kv_start + kv_tile
+        k_t = tl.load(
+            k_ptr + d_cols[:, None] + kv_rows[None, :] * head_dim,
+            mask=kv_rows[None, :] < seq_len,
+            other=0.0,
+        )
+        v = tl.load(
+            v_ptr + kv_rows[:, None] * head_dim + d_cols[None, :],
+            mask=kv_rows[:, None] < seq_len,
+            other=0.0,
+        )
 
-    acc = tl.where(offs_n[None, :] < n, acc, -float("inf"))
-    row_max = tl.max(acc, axis=1)[:, None]
-    exp_acc = tl.exp(acc - row_max)
-    acc = exp_acc / tl.sum(exp_acc, axis=1)[:, None]
+        scores = tl.where(
+            kv_rows[None, :] < seq_len, tl.dot(q, k_t), -float("inf")
+        )
+        new_max = tl.maximum(running_max, tl.max(scores, axis=1))
+        rescale = tl.exp(running_max - new_max)
+        weights = tl.exp(scores - new_max[:, None])
 
-    c_ptrs = c_ptr + offs_m[:, None] * n + offs_n[None, :]
-    c_mask = (offs_m[:, None] < m) & (offs_n[None, :] < n)
-    tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)
+        running_sum = running_sum * rescale + tl.sum(weights, axis=1)
+        output = tl.dot(weights.to(v.dtype), v, output * rescale[:, None])
+        running_max = new_max
+
+    output = output / running_sum[:, None]
+    tl.store(
+        out_ptr + q_rows[:, None] * head_dim + d_cols[None, :],
+        output.to(out_ptr.dtype.element_ty),
+        mask=q_valid,
+    )
 
 
 def flashattention(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    block_m: int = 32,
-    block_k: int = 32,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_q: int = 32,
+    block_kv: int = 32,
 ) -> torch.Tensor:
-    """Compute ``softmax(a @ b, dim=-1)`` for 2-D tensors using a tiled Triton kernel."""
-    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:
+    """Compute ``softmax((q @ k.T) / sqrt(head_dim)) @ v`` for 2-D self-attention tensors."""
+    # ponytail: assumes q, k, v share shape (seq_len, head_dim); add separate seq_q/seq_kv for cross-attention.
+    if q.ndim != 2 or q.shape != k.shape or q.shape != v.shape:
         raise ValueError(
-            f"Incompatible shapes for flashattention: {tuple(a.shape)} and {tuple(b.shape)}."
+            f"Expected matching 2-D shapes for q, k, v, got {tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}."
         )
-    if a.dtype != b.dtype:
-        raise ValueError(f"Mismatched dtypes: {a.dtype} and {b.dtype}.")
+    if not (q.dtype == k.dtype == v.dtype):
+        raise ValueError(f"Mismatched dtypes: {q.dtype}, {k.dtype}, {v.dtype}.")
 
-    a, b = a.contiguous(), b.contiguous()
-    m, k = a.shape
-    n = b.shape[1]
-    out = torch.empty((m, n), device=a.device, dtype=a.dtype)
-    if m == 0 or n == 0:
-        return out
+    seq_len, head_dim = q.shape
+    if seq_len == 0 or head_dim == 0:
+        return torch.empty_like(q)
 
-    # ponytail: single tile over n via next_power_of_2; tile n in two passes if n exceeds SRAM.
-    block_n = max(16, triton.next_power_of_2(n))
-    grid = (triton.cdiv(m, block_m),)
+    # ponytail: generic triton-msl path hits the 32 KB threadgroup limit at BLOCK_D=64;
+    # upgrade to triton-msl's 4-D (Z, H, N_CTX, head_dim) template ABI for head_dim >= 64.
+    block_d = 32
+    if head_dim > block_d:
+        raise ValueError(
+            f"head_dim > {block_d} is not supported on this Metal path (got {head_dim})."
+        )
+
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    if head_dim < block_d:
+        pad = (0, block_d - head_dim)
+        q, k, v = (torch.nn.functional.pad(t, pad) for t in (q, k, v))
+
+    out = torch.empty((seq_len, block_d), device=q.device, dtype=q.dtype)
+    grid = (triton.cdiv(seq_len, block_q),)
     flashattention_kernel[grid](
-        a, b, out, m, n, k, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k
+        q,
+        k,
+        v,
+        out,
+        seq_len,
+        block_d,
+        1.0 / math.sqrt(head_dim),
+        BLOCK_Q=block_q,
+        BLOCK_KV=block_kv,
+        BLOCK_D=block_d,
     )
-    return out
+    return out[:, :head_dim]
 
 
 if __name__ == "__main__":
     torch.manual_seed(0)
-    for shape_a, shape_b in [
-        ((64, 64), (64, 64)),
-        ((33, 77), (77, 19)),
-        ((1, 5), (5, 1)),
-    ]:
-        a = torch.randn(*shape_a, device="mps", dtype=torch.float32)
-        b = torch.randn(*shape_b, device="mps", dtype=torch.float32)
-        ref = torch.softmax(a @ b, dim=-1)
-        err = (flashattention(a, b) - ref).abs().max().item()
-        assert err < 1e-4, f"{shape_a} @ {shape_b} err={err}"
-        print(f"{shape_a} @ {shape_b} fp32 max err: {err:.2e}")
+    for seq_len, head_dim in [(64, 32), (33, 19), (1, 5)]:
+        q = torch.randn(seq_len, head_dim, device="mps", dtype=torch.float32)
+        k = torch.randn(seq_len, head_dim, device="mps", dtype=torch.float32)
+        v = torch.randn(seq_len, head_dim, device="mps", dtype=torch.float32)
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q[None], k[None], v[None]
+        )[0]
+        err = (flashattention(q, k, v) - ref).abs().max().item()
+        assert err < 1e-4, f"({seq_len}, {head_dim}) err={err}"
+        print(f"({seq_len}, {head_dim}) fp32 max err: {err:.2e}")
 
-    a16 = torch.randn(48, 37, device="mps", dtype=torch.float16)
-    b16 = torch.randn(37, 29, device="mps", dtype=torch.float16)
-    ref16 = torch.softmax(a16 @ b16, dim=-1)
-    err16 = (flashattention(a16, b16) - ref16).abs().max().item()
+    q16 = torch.randn(65, 29, device="mps", dtype=torch.float16)
+    k16 = torch.randn(65, 29, device="mps", dtype=torch.float16)
+    v16 = torch.randn(65, 29, device="mps", dtype=torch.float16)
+    ref16 = torch.nn.functional.scaled_dot_product_attention(
+        q16[None], k16[None], v16[None]
+    )[0]
+    err16 = (flashattention(q16, k16, v16) - ref16).abs().max().item()
     assert err16 < 5e-2, f"fp16 err={err16}"
     print(f"float16 max err: {err16:.2e}")
