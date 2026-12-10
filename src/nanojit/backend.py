@@ -6,6 +6,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from nanojit.compiler import Program, bind_arguments, trace
+from nanojit.kernels import KERNELS
 from nanojit.ops import OPS
 from nanojit.passes import optimize
 
@@ -36,6 +37,9 @@ def execute(program: Program, *args: NDArray[Any]) -> NDArray[Any]:
         if inst.op == "const":
             # Keep the raw literal: np.asarray would turn a weak scalar strong.
             env[inst.output] = inst.attrs[0]
+            continue
+        if inst.op in KERNELS:
+            env[inst.output] = KERNELS[inst.op](inst.attrs[0], env)
             continue
         if inst.op not in OPS:
             raise ValueError(f"Unsupported op: {inst.op!r}")

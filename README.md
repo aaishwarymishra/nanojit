@@ -14,8 +14,10 @@ toward optimization and code generation for machine-learning workloads.
 3. `lower_to_ir` walks the resulting graph, assigns virtual registers (`%0`, `%1`,
    ...) and returns a `Program` of SSA `Instruction`s. Constants are stored as
    attributes, separate from register operands.
-4. `optimize` verifies the program, then runs constant folding, CSE, and
-   dead-code elimination. `execute` interprets the result on NumPy.
+4. `optimize` verifies the program, then runs constant folding, CSE, elementwise
+   fusion, and dead-code elimination. Fusion collapses single-use op chains into
+   one `fused_elementwise` call dispatched through a kernel registry. `execute`
+   runs the result on NumPy.
 
 ## Example
 
@@ -56,8 +58,8 @@ Early prototype / learning project.
 - [x] Array / tensor ops and a reference interpreter on NumPy
 - [x] Verifier plus constant folding, CSE, and dead-code elimination
 - [x] Differential tests against eager NumPy (randomized graphs + dtype checks)
-- [ ] Fusion pass + kernel selection (pattern match subgraphs → dispatch)
-- [ ] Metal backend for fused elementwise kernels (Triton optional; see Backends)
+- [x] Fusion pass + NumPy kernel registry (pattern match subgraphs → dispatch)
+- [ ] Backend/Target selection and Metal/Triton dispatch for fused kernels
 
 ## Backends
 
@@ -109,7 +111,8 @@ src/nanojit/
   __main__.py   demo entry point (`python -m nanojit`)
   compiler.py   Expr graph, tracer, and IR lowering
   ops.py        op registry shared by the interpreter and passes
-  passes.py     verifier, constant folding, CSE, DCE, and `optimize`
+  kernels.py    fused-kernel registry and NumPy reference kernel
+  passes.py     verifier, constant folding, CSE, fusion, DCE, and `optimize`
   backend.py    NumPy interpreter and `compile` wrapper
 tests/          compiler, backend, passes, and differential fuzz tests
 benchmarks/

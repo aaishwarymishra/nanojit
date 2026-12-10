@@ -7,7 +7,7 @@ from .compiler import (
     lower_to_ir,
     trace,
 )
-from .passes import constant_fold, cse, dce, optimize, verify
+from .passes import constant_fold, cse, dce, fuse, optimize, verify
 
 __all__ = [
     "Expr",
@@ -19,6 +19,7 @@ __all__ = [
     "cse",
     "dce",
     "execute",
+    "fuse",
     "lower_to_ir",
     "optimize",
     "trace",

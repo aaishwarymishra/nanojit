@@ -12,6 +12,7 @@ from nanojit import (
     cse,
     dce,
     execute,
+    fuse,
     lower_to_ir,
     optimize,
     trace,
@@ -134,6 +135,40 @@ def test_dce_drops_dead_instructions_but_keeps_inputs() -> None:
     assert [i.output for i in trimmed.instructions] == ["%0", "%1", "%4", "%5"]
 
 
+# --- elementwise fusion --------------------------------------------------------
+
+
+def test_fuse_collapses_single_use_chain() -> None:
+    x = tensor("x", (3,), np.float32)
+    fused = fuse(lower_to_ir(x * 2 + 1))
+    verify(fused)
+
+    ops = [i.op for i in fused.instructions]
+    assert ops.count("fused_elementwise") == 1
+    assert "mul" not in ops and "add" not in ops
+
+
+def test_fuse_keeps_shared_intermediate() -> None:
+    def model(x: Any) -> Any:
+        t = x * 2
+        return t + t
+
+    fused = fuse(trace(model, np.zeros((3,), np.float32)))
+    ops = [i.op for i in fused.instructions]
+    assert "mul" in ops and "add" in ops
+    assert "fused_elementwise" not in ops
+
+
+def test_fuse_does_not_cross_matmul() -> None:
+    x = tensor("x", (2, 3), np.float32)
+    y = tensor("y", (3, 4), np.float32)
+    fused = fuse(lower_to_ir(x @ y + 1))
+
+    ops = [i.op for i in fused.instructions]
+    assert "matmul" in ops and "add" in ops
+    assert "fused_elementwise" not in ops
+
+
 # --- pipeline ------------------------------------------------------------------
 
 
@@ -146,4 +181,5 @@ def test_optimize_matches_eager() -> None:
 
     program = optimize(trace(model, x, y))
     verify(program)
+    assert any(i.op == "fused_elementwise" for i in program.instructions)
     np.testing.assert_allclose(execute(program, x, y), model(x, y))

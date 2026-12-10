@@ -4,12 +4,16 @@ This is the compiler half of the project: a verifier plus a few small passes.
 Each pass takes a valid ``Program`` and returns a new one.
 """
 
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
 
 from nanojit.compiler import Instruction, Program
+from nanojit.kernels import KERNELS, Chain
 from nanojit.ops import OPS
+
+ELEMENTWISE = frozenset({"add", "sub", "mul"})
 
 
 def verify(program: Program) -> None:
@@ -27,7 +31,7 @@ def verify(program: Program) -> None:
                     f"Const {inst.output} must have exactly one attribute and no operands."
                 )
         else:
-            if inst.op not in OPS:
+            if inst.op not in OPS and inst.op not in KERNELS:
                 raise ValueError(f"Unsupported op: {inst.op!r}")
             for operand in inst.inputs:
                 if operand not in defined:
@@ -128,11 +132,73 @@ def dce(program: Program) -> Program:
     return Program(instructions=kept, output=program.output)
 
 
+def _leaves(chain: Chain) -> Iterator[str]:
+    if isinstance(chain, str):
+        yield chain
+        return
+    yield from _leaves(chain[1])
+    yield from _leaves(chain[2])
+
+
+def fuse(program: Program) -> Program:
+    """Collapse single-use chains of elementwise ops into one kernel call."""
+    uses = dict.fromkeys((inst.output for inst in program.instructions), 0)
+    consumers: dict[str, str] = {}
+    for inst in program.instructions:
+        for operand in inst.inputs:
+            uses[operand] += 1
+            consumers[operand] = inst.op
+
+    # An intermediate can be inlined only if its sole consumer is elementwise.
+    fused_away = {
+        inst.output
+        for inst in program.instructions
+        if inst.op in ELEMENTWISE
+        and inst.output != program.output
+        and uses[inst.output] == 1
+        and consumers[inst.output] in ELEMENTWISE
+    }
+
+    chains: dict[str, Chain] = {}
+    for inst in program.instructions:
+        if inst.op not in ELEMENTWISE:
+            continue
+        lhs, rhs = inst.inputs
+        chains[inst.output] = (
+            inst.op,
+            chains[lhs] if lhs in fused_away else lhs,
+            chains[rhs] if rhs in fused_away else rhs,
+        )
+
+    kept: list[Instruction] = []
+    for inst in program.instructions:
+        if inst.output in fused_away:
+            continue
+        chain = chains.get(inst.output)
+        if not isinstance(chain, tuple):
+            kept.append(inst)
+            continue
+        if not (isinstance(chain[1], tuple) or isinstance(chain[2], tuple)):
+            kept.append(inst)
+            continue
+        kept.append(
+            Instruction(
+                output=inst.output,
+                op="fused_elementwise",
+                inputs=tuple(dict.fromkeys(_leaves(chain))),
+                spec=inst.spec,
+                attrs=(chain,),
+            )
+        )
+    return Program(instructions=kept, output=program.output)
+
+
 def optimize(program: Program) -> Program:
-    """Run the default pipeline: fold, CSE, then dead-code elimination."""
+    """Run the default pipeline: fold, CSE, fuse, then dead-code elimination."""
     verify(program)
     program = constant_fold(program)
     program = cse(program)
+    program = fuse(program)
     program = dce(program)
     verify(program)
     return program
